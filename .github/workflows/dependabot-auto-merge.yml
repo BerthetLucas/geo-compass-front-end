@@ -1,0 +1,138 @@
+name: Dependabot Auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  contents: write
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: latest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: "pnpm"
+
+      # The release delay is handled by the Dependabot cooldown, which lets
+      # security updates through immediately.
+      - name: Install dependencies
+        run: |
+          pnpm config set minimum-release-age 0
+          pnpm install --frozen-lockfile
+
+      # next build also type-checks the project
+      - name: Build project
+        run: pnpm build
+
+      - name: Analyze with Claude
+        id: claude
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PACKAGES: ${{ steps.metadata.outputs.dependency-names }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          PAYLOAD=$(jq -n '{
+            model: "claude-haiku-4-5-20251001",
+            max_tokens: 300,
+            messages: [{
+              role: "user",
+              content: ("Tu es un expert en dependances npm. Analyse cette PR Dependabot pour une application web (Next.js + React + TypeScript). Elle peut regrouper plusieurs packages.\nTitre: " + env.PR_TITLE + "\nPackages: " + env.PACKAGES + "\nType: " + env.UPDATE_TYPE + "\nDescription PR:\n\n" + env.PR_BODY + "\n\nReponds UNIQUEMENT avec du JSON brut valide, sans balises markdown, sans texte avant ou apres: {\"safe\": true/false, \"reason\": \"une phrase en francais expliquant pourquoi\"}\nsafe=true = pas de breaking changes attendus pour aucun des packages, merge automatique OK.")
+            }]
+          }')
+
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "content-type: application/json" \
+            -d "$PAYLOAD")
+          echo "Claude raw response: $RESPONSE"
+
+          # Anything other than a valid {safe, reason} object leaves safe empty
+          VERDICT=$(echo "$RESPONSE" | jq -r '.content[0].text' | sed 's/```json//g; s/```//g')
+          SAFE=$(echo "$VERDICT" | jq -r '.safe | select(type == "boolean")')
+          REASON=$(echo "$VERDICT" | jq -r '.reason | strings' | tr '\n' ' ')
+
+          echo "safe=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+
+      # Build OK + patch/minor (highest bump of the group) + Claude says safe
+      - name: Auto-merge
+        id: merge
+        if: |
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+           steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
+          steps.claude.outputs.safe == 'true'
+        run: gh pr merge --squash "$PR_URL"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Discord
+        if: ${{ !cancelled() }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          JOB_STATUS: ${{ job.status }}
+          MERGED: ${{ steps.merge.outcome }}
+          SAFE: ${{ steps.claude.outputs.safe }}
+          REASON: ${{ steps.claude.outputs.reason }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PACKAGES: ${{ steps.metadata.outputs.dependency-names }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          GREEN=3066993; ORANGE=15105570; RED=15158332
+
+          if [ "$JOB_STATUS" = "failure" ]; then
+            TITLE="Echec du workflow - PR non mergee"; COLOR=$RED
+          elif [ "$MERGED" = "success" ]; then
+            TITLE="Dependance auto-mergee"; COLOR=$GREEN
+          elif [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
+            TITLE="Mise a jour majeure - review requise"; COLOR=$ORANGE
+          elif [ "$SAFE" = "false" ]; then
+            TITLE="Review requise - Claude a detecte un risque"; COLOR=$ORANGE
+          else
+            TITLE="Analyse impossible - review manuelle requise"; COLOR=$ORANGE
+          fi
+
+          # Discord rejects empty fields and values over 1024 characters
+          PAYLOAD=$(jq -n --arg title "$TITLE" --argjson color "$COLOR" '
+            def field($name; $value): {name: $name, value: (if $value == "" then "Non disponible" else $value[:1000] end)};
+            {embeds: [{
+              title: $title,
+              color: $color,
+              fields: [
+                field("Mise a jour"; env.PR_TITLE),
+                field("Packages"; env.PACKAGES),
+                field("Type"; env.UPDATE_TYPE),
+                field("Analyse Claude"; env.REASON),
+                field("PR"; env.PR_URL)
+              ]
+            }]}')
+          curl -sS --fail-with-body -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"
